@@ -199,11 +199,13 @@ class RuleCompiler:
 
     @classmethod
     def from_env(cls):
-        if os.getenv("NIGHTWATCH_LLM_FALLBACK") != "1":
-            return cls()
         provider = os.getenv("NIGHTWATCH_LLM_PROVIDER", "").strip().lower()
+        if not provider and os.getenv("VERTEX_API_KEY"):
+            provider = "vertex"
+        if not provider and os.getenv("OPENAI_API_KEY") and os.getenv("NIGHTWATCH_LLM_MODEL"):
+            provider = "openai"
         if not provider:
-            provider = "vertex" if os.getenv("VERTEX_API_KEY") else "openai"
+            return cls()
 
         if provider == "vertex":
             api_key = os.environ.get("VERTEX_API_KEY", "").strip()
@@ -227,8 +229,16 @@ class RuleCompiler:
     async def __call__(self, ruleset):
         ordered = ordered_rules(ruleset)
         compiled, unresolved = {}, []
+        # A configured LLM is the default compiler. The local parser remains
+        # available when no provider credentials are configured.
+        llm_primary = self.translator is not None
         for source in ordered:
             rule_id = source["id"]
+            if llm_primary:
+                if self.translator is None:
+                    raise ValueError("LLM primary requires an enabled LLM translator")
+                unresolved.append(source)
+                continue
             try:
                 compiled[rule_id] = parse_rule(rule_id, source["text"])
             except ValueError:

@@ -20,6 +20,23 @@ The API listens on `http://localhost:8000` by default. Open Swagger UI at
 Swagger UI loads its interface assets from unpkg, so viewing the interactive
 documentation requires an internet connection. The API itself runs locally.
 
+## Configure Gemini rule translation
+
+If `VERTEX_API_KEY` is set, the service uses Vertex AI to translate every
+ruleset by default. No `NIGHTWATCH_LLM_PRIMARY` or fallback toggle is needed.
+The local parser is used when no LLM provider credentials are configured.
+
+For local development, copy `.env.example` to `.env`, add your Vertex API key,
+and export the values before starting the service. PowerShell does not load
+`.env` files automatically; set the key in that terminal with:
+
+```powershell
+$env:VERTEX_API_KEY = "your-vertex-api-key"
+```
+
+The Vertex model can be selected with `VERTEX_MODEL` (defaults to
+`gemini-4-hydrogen`); `VERTEX_FALLBACK_MODEL` is used if the first model fails.
+
 ## Replay the sample
 
 Keep the service running, open a second PowerShell window in this directory,
