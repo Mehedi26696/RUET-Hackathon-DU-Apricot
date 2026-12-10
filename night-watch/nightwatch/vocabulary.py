@@ -66,11 +66,15 @@ def rolling(phrase, minutes):
             return {5: "card_cnt_5m", 10: "card_count_10m", 15: "card_txn_15m", 30: "card_30m"}.get(minutes)
         return None
     if has(r"\bagents?\b") and has(CASH):
-        return "agents_90m" if minutes == 90 else None
-    if has(r"sender|payer|sending accounts?|source accounts?|different accounts?|distinct accounts?|unique accounts?"):
+        return "agents_90m" if minutes == 90 and current else None
+    if has(r"sender|payer|sending accounts?|source accounts?|different accounts?|distinct accounts?|unique accounts?|different values of.*account|same payee account"):
         if minutes == 60:
             return "senders_to_cp_60m" if current else "payers_60m"
+        if not current:
+            return None
         return {15: "senders_15m", 30: "cp_senders_30m"}.get(minutes)
+    if current:
+        return None
     if has(r"distinct|different|unique"):
         if has(r"customers?|people") and has(r"(?:same|this|shared) device|using (?:a|the) device"):
             return "dev_people_60m" if minutes == 60 else None
@@ -123,10 +127,10 @@ NAMES = (
     ("txn.amount_pct_of_monthly_avg", r"(?:percent|percentage|proportion|%)"),
     ("account.balance", r"\bbalance\b|(?:could|can|available to) still spend|available (?:funds|to spend)|spendable"),
     ("txn.hour", r"(?:dhaka.*hour|hour.*dhaka|local hour|hour of (?:the )?day|local time)"),
-    ("txn.geo_is_home", r"(?=.*(?:home|usual))(?=.*(?:matches|match|same|made (?:from|in)|from (?:their|the customer's)|exactly|at home))"),
-    ("event.customer.last_active_days", r"last activ|inactive|dormant for"),
+    ("txn.geo_is_home", r"(?=.*(?:home|usual))(?=.*(?:matches|match|same|made (?:from|in)|from (?:their|the customer's)|exactly|at home|city is.*usual city))"),
+    ("event.customer.last_active_days", r"last activ|prior activ|inactive|dormant for"),
     ("event.customer.account_age_days", r"account age|account.*(?:opened|days old)|days since.*open"),
-    ("event.customer.avg_monthly_out", r"(?:average|usual).*month|monthly average"),
+    ("event.customer.avg_monthly_out", r"(?:average|usual|typical).*month|monthly (?:average|spend|outgoing)"),
     ("event.customer.home_geo", r"(?:usual|home) (?:city|district|location|geography)"),
     ("event.beneficiary.account_id", r"(?:beneficiary|saved payee).*account|account saved as"),
     ("event.beneficiary.bank", r"(?:beneficiary|saved payee).*bank"),

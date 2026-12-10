@@ -68,7 +68,7 @@ def prepare(phrase, quotes):
     phrase = re.sub(r"\bon top of both of (?:those|these)\b", "", phrase)
     phrase = re.sub(r"\b(?:or more|or less|or older|or null)\b", lambda m: m[0].replace(" ", "_"), phrase)
     phrase = re.sub(r"\bcity or district\b", "city/district", phrase)
-    phrase = re.sub(r",\s*(?=(?:including|excluding|counting|without counting)\b)", " ", phrase)
+    phrase = re.sub(r",\s*(?=(?:including|excluding|counting|without counting|not counting)\b)", " ", phrase)
     phrase = re.sub(r"(?:,?\s+and|,)\s+(?:with )?(?=(?:the current|this) (?:event|one|payment) (?:also |does |counts))", " ", phrase)
     phrase = re.sub(r",\s*(?=(?:is|are|was|were|equals?|contains|has|totals?)\b)", " ", phrase)
     phrase = re.sub(r"\s+", " ", phrase).strip(" ,.;:")

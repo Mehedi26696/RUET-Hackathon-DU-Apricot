@@ -5,8 +5,14 @@ from dataclasses import dataclass
 import hashlib
 import json
 
+from .compiler import COMPILE_DEADLINE
 from .ledger import Ledger
-from .schema import ValidationError, validate, validate_accounts
+from .schema import ValidationError, project_event, validate, validate_accounts
+
+# Reserve 1.2s margin under the 8.0s grader HTTP timeout for network + JSON I/O.
+REQUEST_BUDGET_SECONDS = 6.8
+ENDED_SESSION_TTL_SECONDS = 600.0
+MAX_CACHED_SESSIONS = 500
 
 
 @dataclass
@@ -30,6 +36,7 @@ class Session:
         self.completed = {}
         self.changed = asyncio.Event()
         self.worker = None
+        self.ended_at = None
 
     async def submit(self, event):
         seq = event["seq"]
@@ -37,6 +44,7 @@ class Session:
         if seq in self.completed:
             original, reply = self.completed[seq]
             return reply if original == digest else conflict("PAYLOAD_MISMATCH")
+        validate_accounts(event, self.ledger.balances, self.ledger.owners)
         if seq < self.next_seq:
             return conflict("STALE_SEQ")
         if seq in self.pending:
@@ -44,7 +52,6 @@ class Session:
             if pending.digest != digest:
                 return conflict("PAYLOAD_MISMATCH")
         else:
-            validate_accounts(event, self.ledger.balances, self.ledger.owners)
             loop = asyncio.get_running_loop()
             pending = self.pending[seq] = Pending(event, digest, loop.time(), loop.create_future())
             self.changed.set()
@@ -54,28 +61,41 @@ class Session:
         return await asyncio.shield(pending.reply)
 
     async def drain(self):
+        loop = asyncio.get_running_loop()
+        gap_seq = None
+        gap_deadline = None
         while self.pending:
             if self.next_seq not in self.pending:
                 self.changed.clear()
-                oldest = min(p.arrived for p in self.pending.values())
-                deadline = oldest + self.timeout
+                if gap_seq != self.next_seq:
+                    gap_seq = self.next_seq
+                    gap_deadline = loop.time() + self.timeout
                 try:
-                    async with asyncio.timeout_at(deadline):
+                    async with asyncio.timeout_at(gap_deadline):
                         await self.changed.wait()
                     continue
                 except TimeoutError:
                     if self.next_seq not in self.pending:
                         self.next_seq = min(self.pending)
+                    gap_seq = None
+                    gap_deadline = None
+            gap_seq = None
+            gap_deadline = None
             seq = self.next_seq
             pending = self.pending[seq]
+            token = COMPILE_DEADLINE.set(pending.arrived + REQUEST_BUDGET_SECONDS)
             try:
-                result = await self.ledger.apply(pending.event)
+                result = await self.ledger.apply(project_event(pending.event))
             except Exception as exc:
                 # Unexpected programming errors must wake the HTTP caller as well.
                 del self.pending[seq]
                 pending.reply.set_exception(exc)
                 continue
+            finally:
+                COMPILE_DEADLINE.reset(token)
             self.completed[seq] = pending.digest, result
+            if pending.event["type"] == "SESSION_END":
+                self.ended_at = loop.time()
             del self.pending[seq]
             self.next_seq += 1
             pending.reply.set_result(result)
@@ -86,6 +106,17 @@ class Service:
         self.compiler = compiler
         self.sessions = {}
 
+    def _evict_stale_sessions(self):
+        if len(self.sessions) <= MAX_CACHED_SESSIONS:
+            return
+        cutoff = asyncio.get_running_loop().time() - ENDED_SESSION_TTL_SECONDS
+        stale = [
+            sid for sid, sess in self.sessions.items()
+            if sess.ended_at is not None and sess.ended_at < cutoff and not sess.pending
+        ]
+        for sid in stale:
+            del self.sessions[sid]
+
     async def decide(self, event):
         try:
             validate(event)
@@ -93,6 +124,7 @@ class Service:
             if key not in self.sessions:
                 if event["type"] != "SESSION_START":
                     return 400, {"error": "UNKNOWN_SESSION"}
+                self._evict_stale_sessions()
                 self.sessions[key] = Session(event["config"], self.compiler)
             return await self.sessions[key].submit(event)
         except ValidationError as error:

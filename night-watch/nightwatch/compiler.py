@@ -1,9 +1,12 @@
 """Compile one complete replacement ruleset before installing it on its session."""
 
+from contextvars import ContextVar
 import re
 
 from .english import REASONS, parse_rule
 from .rules import NUMERIC, Group, Leaf, Rule, Ruleset
+
+COMPILE_DEADLINE = ContextVar("compile_deadline", default=None)
 
 
 def ordered_rules(ruleset):

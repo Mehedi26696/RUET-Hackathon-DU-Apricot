@@ -212,3 +212,28 @@ def validate_accounts(event, balances, owners=None):
             raise ValidationError("UNKNOWN_ACCOUNT", "internal payee is absent from config.accounts")
         if destination == source:
             _invalid("counterparty.account_id", "must be another account for an internal transfer")
+
+
+_ENVELOPE_KEYS = ("session_id", "seq", "type", "ts", "received_at")
+_MERCHANT_KEYS = ("id", "category", "country")
+_COUNTERPARTY_KEYS = ("account_id", "bank", "name", "first_seen")
+
+
+def project_event(event):
+    """Return a copy containing only documented fields for event['type'] (PS §7.2)."""
+    kind = event["type"]
+    clean = {k: event[k] for k in _ENVELOPE_KEYS}
+    for k in _EVENT_FIELDS[kind]:
+        val = event[k]
+        if k == "customer":
+            val = {ck: val[ck] for ck in _CUSTOMER}
+        elif k == "counterparty":
+            val = {ck: val[ck] for ck in _COUNTERPARTY_KEYS}
+        elif k == "beneficiary":
+            val = {ck: val[ck] for ck in _PAYEE}
+        elif k == "merchant":
+            val = {ck: val[ck] for ck in _MERCHANT_KEYS}
+        clean[k] = val
+    if kind in ("TRANSFER", "MFS_CASHOUT") and "memo" in event:
+        clean["memo"] = event["memo"]
+    return clean
