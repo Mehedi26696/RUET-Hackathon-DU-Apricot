@@ -219,6 +219,32 @@ _MERCHANT_KEYS = ("id", "category", "country")
 _COUNTERPARTY_KEYS = ("account_id", "bank", "name", "first_seen")
 
 
+def _project_ruleset(ruleset):
+    default = ruleset["default"]
+    return {
+        "version": ruleset["version"],
+        "default": {"decision": default["decision"], "reason": default["reason"]},
+        "rules": [
+            {"id": r["id"], "priority": r["priority"], "enabled": r["enabled"], "text": r["text"]}
+            for r in ruleset["rules"]
+        ],
+    }
+
+
+def _project_config(config):
+    return {
+        "night_start": config["night_start"],
+        "night_end": config["night_end"],
+        "hold_capacity_per_hour": config["hold_capacity_per_hour"],
+        "gap_timeout_ms": config["gap_timeout_ms"],
+        "accounts": [
+            {"account_id": a["account_id"], "customer_id": a["customer_id"], "balance": a["balance"]}
+            for a in config["accounts"]
+        ],
+        "rules": _project_ruleset(config["rules"]),
+    }
+
+
 def project_event(event):
     """Return a copy containing only documented fields for event['type'] (PS §7.2)."""
     kind = event["type"]
@@ -233,6 +259,10 @@ def project_event(event):
             val = {ck: val[ck] for ck in _PAYEE}
         elif k == "merchant":
             val = {ck: val[ck] for ck in _MERCHANT_KEYS}
+        elif k == "config":
+            val = _project_config(val)
+        elif k == "rules":
+            val = _project_ruleset(val)
         clean[k] = val
     if kind in ("TRANSFER", "MFS_CASHOUT") and "memo" in event:
         clean["memo"] = event["memo"]

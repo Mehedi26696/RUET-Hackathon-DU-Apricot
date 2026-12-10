@@ -34,6 +34,7 @@ SUM = r"\bsum\b|\btotal(?:l?ed)?\b|\bcombined\b|\baltogether\b|\badding up\b"
 SMALL_PAYMENT = (r"(?:amount (?:is |was )?|(?:payments?|charges?) (?:of |worth )?|each (?:of )?)"
                  r"(?:no more than 100\b|at most 100\b|100 (?:taka )?or less)")
 INC = r"\binclud(?:es?|ing)\s+(?:this|the current)|\b(?:this (?:one|payment|event)|current (?:one|payment|event)) (?:also )?counts|\bcounting (?:this|the current)"
+EXC = r"\b(?:excluding|not counting|without counting|does not count|doesn't count)\b"
 FAILED = r"\bfail(?:ed|ure|ures|s)?\b|\bunsuccessful\b|\b(?:unsuccessfully|unsuccessful)\b|success (?:is |equals )?false|didn.t (?:work|succeed)"
 CASH = r"cash[ -]?outs?|cashed out"
 CARD = r"card (?:payments?|transactions?|charges?)"
@@ -43,8 +44,12 @@ def rolling(phrase, minutes):
     """Select a particular feature, including its window and current-event variant."""
     def has(pattern):
         return bool(re.search(pattern, phrase))
-    current = has(INC)
+    current = (not has(EXC)) and has(INC)
+    by_customer = has(r"(?:same|this|by this|by the|of the same) customer") and not has(r"(?:same|this) account")
+    by_account = has(r"(?:same|this|from this|from the same) account") and not has(r"(?:same|this) customer")
     if has(r"outgoing payments?|\boutgoing (?:transactions?|money)"):
+        if by_customer:
+            return None
         if has(SUM) and not has(r"(?:total|combined) (?:number|count)"):
             if current:
                 return "out_sum_30m_inc" if minutes == 30 else None
@@ -57,6 +62,8 @@ def rolling(phrase, minutes):
                 return f"out_count_{minutes}m"
         return None
     if has(CARD):
+        if by_account or by_customer:
+            return None
         if has(MAX):
             if (minutes, current) in ((30, False), (120, True)):
                 return f"card_max_{minutes}m"
@@ -66,7 +73,7 @@ def rolling(phrase, minutes):
             return {5: "card_cnt_5m", 10: "card_count_10m", 15: "card_txn_15m", 30: "card_30m"}.get(minutes)
         return None
     if has(r"\bagents?\b") and has(CASH):
-        return "agents_90m" if minutes == 90 and current else None
+        return "agents_90m" if minutes == 90 and current and not by_customer else None
     if has(r"sender|payer|sending accounts?|source accounts?|different accounts?|distinct accounts?|unique accounts?|different values of.*account|same payee account"):
         if minutes == 60:
             return "senders_to_cp_60m" if current else "payers_60m"
@@ -79,31 +86,33 @@ def rolling(phrase, minutes):
         if has(r"customers?|people") and has(r"(?:same|this|shared) device|using (?:a|the) device"):
             return "dev_people_60m" if minutes == 60 else None
         if has(r"devices?"):
-            return "devices_60m" if minutes == 60 else None
+            return "devices_60m" if minutes == 60 and not by_account else None
     if has(CASH) and has(r"transfer") and has(r"device"):
         return "dev_big_60m" if minutes == 60 and has(r"\b10000\b") else None
     if has(FAILED):
         if has(r"device"):
             return "dev_fail_30m" if minutes == 30 else None
+        if by_account:
+            return None
         if minutes == 25:
             return "failed_25m"
         if minutes in (20, 30, 45, 60):
             return f"failed_logins_{minutes}m"
         return None
     if has(r"bill payments?|bills? paid"):
-        return "bills_20m" if minutes == 20 else None
+        return "bills_20m" if minutes == 20 and not by_customer else None
     if has(CASH):
         if has(MAX):
-            return "cash_max_45m" if minutes == 45 else None
-        if has(r"customer"):
+            return "cash_max_45m" if minutes == 45 and not by_customer else None
+        if has(r"customer") and not by_account:
             return "cash_count_60m" if minutes == 60 else None
-        return "cashouts_10m" if minutes == 10 else None
+        return "cashouts_10m" if minutes == 10 and not by_customer else None
     if has(r"transfer") and has(SUM):
         if has(r"log[ -]?ins?"):
-            return "cust_amt_60m" if minutes == 60 else None
+            return "cust_amt_60m" if minutes == 60 and not by_account else None
         if has(r"new payee|new recipient|never paid|first paid|first.seen|first payment date"):
-            return "out_new_sum_90m" if minutes == 90 else None
-    if has(r"transfer") and has(MAX) and minutes == 60:
+            return "out_new_sum_90m" if minutes == 90 and not by_customer else None
+    if has(r"transfer") and has(MAX) and minutes == 60 and not by_customer:
         return "tr_max_60m"
     return None
 

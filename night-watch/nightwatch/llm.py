@@ -16,7 +16,8 @@ from .rules import Ruleset
 PARTIAL_TRANSLATIONS = ContextVar("partial_translations", default=None)
 MAX_TEXT_CACHE_ENTRIES = 2048
 MAX_COMPILE_BUDGET_SECONDS = 5.5
-MIN_COMPILE_BUDGET_SECONDS = 0.5
+MIN_USABLE_LLM_BUDGET_SECONDS = 0.15
+VALID_PROVIDER_PREFS = frozenset({"", "auto", "local_only", "deepseek_only", "vertex_only", "openai_only"})
 
 EVENT_FIELDS = """
 type amount account_id customer.id customer.segment customer.age_band customer.account_age_days
@@ -273,26 +274,47 @@ def _cache_put(cache, text, rule_obj):
     cache[text] = rule_obj
 
 
+def _valid_key(value):
+    key = (value or "").strip()
+    if not key or key.lower().startswith("replace-with-"):
+        return ""
+    return key
+
+
 def _build_chained_translator(callers):
-    """Parallel per-rule translator with ordered provider fallback, partial capture, and bounded text cache."""
+    """Parallel per-rule translator with single-flight dedup, ordered fallback, partial capture, and bounded cache."""
     system_text = instructions()
     text_cache = {}
+    inflight = {}
 
-    async def translate_one(client, rule_id, text, partial_sink):
+    async def run_text(rule_id, text):
         masked_text, quotes = _mask_quotes(text)
         last_exc = None
-        for caller in callers:
-            try:
-                rule_obj = await caller(client, system_text, rule_id, masked_text)
-                rule_obj = _unmask_ast(rule_obj, quotes)
-                _validate_single_translation(rule_obj)
-                _cache_put(text_cache, text, rule_obj)
-                if partial_sink is not None:
-                    partial_sink[rule_id] = rule_obj
-                return rule_id, rule_obj
-            except (aiohttp.ClientError, TimeoutError, KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
-                last_exc = exc
-        raise ValueError(f"all LLM providers failed for {rule_id}") from last_exc
+        try:
+            async with aiohttp.ClientSession() as client:
+                for caller in callers:
+                    try:
+                        rule_obj = await caller(client, system_text, rule_id, masked_text)
+                        rule_obj = _unmask_ast(rule_obj, quotes)
+                        _validate_single_translation(rule_obj)
+                        _cache_put(text_cache, text, rule_obj)
+                        return rule_obj
+                    except (aiohttp.ClientError, TimeoutError, KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
+                        last_exc = exc
+            raise ValueError(f"all LLM providers failed for {rule_id}") from last_exc
+        finally:
+            inflight.pop(text, None)
+
+    async def resolve_one(rule_id, text, partial_sink):
+        task = inflight.get(text)
+        if task is None or task.done():
+            task = asyncio.create_task(run_text(rule_id, text))
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            inflight[text] = task
+        rule_obj = await asyncio.shield(task)
+        if partial_sink is not None:
+            partial_sink[rule_id] = rule_obj
+        return rule_id, rule_obj
 
     async def translate(rules):
         partial_sink = PARTIAL_TRANSLATIONS.get()
@@ -309,11 +331,10 @@ def _build_chained_translator(callers):
         if not missing:
             return result
 
-        async with aiohttp.ClientSession() as client:
-            outcomes = await asyncio.gather(
-                *(translate_one(client, rid, txt, partial_sink) for rid, txt in missing.items()),
-                return_exceptions=True,
-            )
+        outcomes = await asyncio.gather(
+            *(resolve_one(rid, txt, partial_sink) for rid, txt in missing.items()),
+            return_exceptions=True,
+        )
         first_exc = None
         for item in outcomes:
             if isinstance(item, BaseException):
@@ -338,27 +359,32 @@ class RuleCompiler:
 
     @classmethod
     def from_env(cls):
-        callers = []
         provider_pref = os.getenv("NIGHTWATCH_LLM_PROVIDER", "").strip().lower()
+        if provider_pref not in VALID_PROVIDER_PREFS:
+            raise ValueError(f"Unsupported NIGHTWATCH_LLM_PROVIDER: {provider_pref!r}")
+        if provider_pref == "local_only":
+            return cls()
+
+        callers = []
 
         # 1. DeepSeek (primary when DEEPSEEK_API_KEY is configured)
-        ds_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
-        if ds_key and provider_pref not in ("vertex_only", "openai_only"):
+        ds_key = _valid_key(os.getenv("DEEPSEEK_API_KEY"))
+        if ds_key and provider_pref in ("", "auto", "deepseek_only"):
             ds_model = os.getenv("DEEPSEEK_MODEL", "deepseek-flash").strip()
             ds_url = os.getenv("DEEPSEEK_BASE_URL", DEEPSEEK_DEFAULT_URL).strip()
             ds_effort = os.getenv("DEEPSEEK_REASONING_EFFORT", "none").strip()
             callers.append(_make_deepseek_caller(ds_key, ds_model, ds_url, ds_effort, timeout_s=2.2))
 
-        # 2. OpenAI-compatible (if explicitly configured via OPENAI_API_KEY + NIGHTWATCH_LLM_MODEL)
-        oa_key = os.getenv("OPENAI_API_KEY", "").strip()
+        # 2. OpenAI-compatible (only when explicitly configured via OPENAI_API_KEY + NIGHTWATCH_LLM_MODEL)
+        oa_key = _valid_key(os.getenv("OPENAI_API_KEY"))
         oa_model = os.getenv("NIGHTWATCH_LLM_MODEL", "").strip()
-        if oa_key and oa_model and provider_pref not in ("vertex_only",):
+        if oa_key and oa_model and provider_pref in ("", "auto", "openai_only"):
             oa_url = os.getenv("OPENAI_BASE_URL", OPENAI_DEFAULT_URL).strip()
             callers.append(_make_deepseek_caller(oa_key, oa_model, oa_url, "", timeout_s=2.5))
 
         # 3. Vertex AI Express (primary if no DeepSeek/OpenAI, otherwise automatic fallback)
-        vtx_key = os.getenv("VERTEX_API_KEY", "").strip()
-        if vtx_key and provider_pref not in ("deepseek_only", "openai_only"):
+        vtx_key = _valid_key(os.getenv("VERTEX_API_KEY"))
+        if vtx_key and provider_pref in ("", "auto", "vertex_only"):
             vtx_primary = os.getenv("VERTEX_MODEL", "gemini-3.5-flash-lite").strip()
             vtx_fallback = os.getenv("VERTEX_FALLBACK_MODEL", "gemini-4-hydrogen").strip()
             vtx_thinking = os.getenv("VERTEX_THINKING_LEVEL", "LOW").strip()
@@ -378,7 +404,7 @@ class RuleCompiler:
         if deadline is None:
             return MAX_COMPILE_BUDGET_SECONDS
         remaining = deadline - asyncio.get_running_loop().time()
-        return max(MIN_COMPILE_BUDGET_SECONDS, min(MAX_COMPILE_BUDGET_SECONDS, remaining))
+        return max(0.0, min(MAX_COMPILE_BUDGET_SECONDS, remaining))
 
     async def __call__(self, ruleset):
         ordered = ordered_rules(ruleset)
@@ -400,7 +426,10 @@ class RuleCompiler:
             partial_sink = {}
             token = PARTIAL_TRANSLATIONS.set(partial_sink)
             try:
-                async with asyncio.timeout(self._remaining_budget()):
+                budget = self._remaining_budget()
+                if budget < MIN_USABLE_LLM_BUDGET_SECONDS:
+                    raise TimeoutError("compilation deadline exhausted")
+                async with asyncio.timeout(budget):
                     result = await self.translator({r["id"]: r["text"] for r in unresolved})
                 translated = compile_structured({**ruleset, "rules": unresolved}, result)
                 compiled.update((r.id, r) for r in translated.rules)

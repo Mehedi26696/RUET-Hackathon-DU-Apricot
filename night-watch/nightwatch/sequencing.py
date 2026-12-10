@@ -102,6 +102,17 @@ class Session:
             pending.reply.set_result(result)
 
 
+    def compact(self):
+        """Free heavy rolling-window history after SESSION_END while retaining idempotency replies."""
+        if self.ledger is not None:
+            self.ledger.history.windows.clear()
+            self.ledger.history.latest.clear()
+            self.ledger.history.beneficiaries.clear()
+            self.ledger.holds.clear()
+            self.ledger.transfer_payees.clear()
+            self.ledger.hourly_holds.clear()
+
+
 class Service:
     def __init__(self, compiler):
         self.compiler = compiler
@@ -111,12 +122,9 @@ class Service:
         if len(self.sessions) <= MAX_CACHED_SESSIONS:
             return
         cutoff = asyncio.get_running_loop().time() - ENDED_SESSION_TTL_SECONDS
-        stale = [
-            sid for sid, sess in self.sessions.items()
-            if sess.ended_at is not None and sess.ended_at < cutoff and not sess.pending
-        ]
-        for sid in stale:
-            del self.sessions[sid]
+        for sess in self.sessions.values():
+            if sess.ended_at is not None and sess.ended_at < cutoff and not sess.pending:
+                sess.compact()
 
     async def decide(self, event):
         try:
