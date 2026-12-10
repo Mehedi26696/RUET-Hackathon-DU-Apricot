@@ -10,7 +10,7 @@ import aiohttp
 
 from .compiler import COMPILE_DEADLINE, compile_structured, condition_from_json, ordered_rules
 from .english import REASONS, parse_rule
-from .features import LATEST, WINDOWS
+from .features import LATEST, WINDOW_BY_NAME, WINDOWS
 from .rules import Ruleset
 
 PARTIAL_TRANSLATIONS = ContextVar("partial_translations", default=None)
@@ -45,9 +45,10 @@ OPENAI_DEFAULT_URL = "https://api.openai.com/v1/chat/completions"
 def instructions():
     catalog = []
     for spec in WINDOWS:
+        scope = "INCLUDES current event" if spec.include_current else "EXCLUDES current event"
         catalog.append(f"f.{spec.name}: {spec.operation} {spec.value if spec.operation != 'count' else 'events'} "
-                       f"of {'/'.join(spec.types)} keyed by {spec.key}, {spec.minutes} min inclusive window; "
-                       f"include current={spec.include_current}, filter={spec.predicate or 'none'}")
+                       f"of {'/'.join(spec.types)} keyed by {spec.key}, {spec.minutes}m window, "
+                       f"{scope}, filter={spec.predicate or 'none'}")
     for spec in LATEST:
         catalog.append(f"f.{spec.name}: {spec.value or 'whole minutes since'} latest prior "
                        f"{'/'.join(spec.types)} keyed by {spec.key}, filter={spec.predicate or 'none'}")
@@ -90,8 +91,15 @@ CRITICAL RULES (follow strictly):
      event.customer.age_band: "18-25", "26-35", "36-45", "46-59", "60+"
      event.entry_mode: "ONLINE", "POS"
      event.verdict: "FRAUD", "LEGIT"
-3. Undefined features / unsupported windows:
-   - If the text mentions ANY metric not in the Known keywords below (e.g. a risk score, credit score, or a minute window not explicitly listed such as 120m failed logins), you MUST use "fact": "undefined". NEVER substitute a different window!
+3. Undefined features — STRICT EXACT MATCH on ALL 4 dimensions (metric/event types, grouping key, window minutes, AND INCLUDES vs EXCLUDES current event):
+   - If the text mentions ANY metric not in Known Features below, OR mismatches ANY of those 4 dimensions, you MUST output "fact": "undefined". NEVER substitute a nearby feature!
+   - NEVER substitute a different window (e.g. 120m failed logins -> "undefined", NOT f.failed_logins_60m).
+   - NEVER substitute a different grouping key (e.g. outgoing payments by same customer instead of same account, or failed logins on same account instead of same customer, or card txns on same account instead of same card -> "undefined").
+   - NEVER substitute INCLUDES current event for EXCLUDES current event or vice versa!
+     * ONLY these 6 rolling features INCLUDE the current event: f.agents_90m, f.card_max_120m, f.cp_senders_30m, f.out_sum_30m_inc, f.senders_15m, f.senders_to_cp_60m.
+     * ALL other rolling features EXCLUDE the current event.
+     * For 15m/30m payee senders, 90m cash-out agents, or 120m card max: if the text excludes the current event ("excluding this event", "not counting the current event", "without counting this event", "current event does not count", "before this event" without saying this/current event counts or is included), NO exclude-current feature exists -> MUST output "fact": "undefined" (NEVER f.senders_15m, f.cp_senders_30m, f.agents_90m, or f.card_max_120m)!
+     * Conversely, if the text says "including this event" / "this event also counts" for an EXCLUDES-current feature that has no include-current twin (only f.out_sum_30m_inc and f.senders_to_cp_60m have twins) -> MUST output "fact": "undefined"!
 4. Feature filters: failure/success mean login success is false/true, new_payee means first_seen is null, big means amount >= 10000, small means amount <= 100.
 
 Examples:
@@ -100,6 +108,12 @@ Output: {"R-ATO-02":{"when":{"all":[{"fact":"f.mins_since_sim_swap","op":"lte","
 
 Input: {"R-MIX": "If whether the payee is new equals the number 1, or the customer's risk score is 50 or more, hold it for the analysts with no fraud reason, and keep checking the rest."}
 Output: {"R-MIX":{"when":{"any":[{"fact":"counterparty.is_new","op":"eq","value":1},{"fact":"undefined","op":"gte","value":50}]},"then":{"decision":"HOLD","reason":"NONE","freeze":false},"stop":false}}
+
+Input: {"R-EXCL15": "If the number of different sender accounts among transfers to the same payee account in the 15 minutes before this event, not counting the current event, is missing or null, hold it for the analysts as mule activity, and keep checking the rest."}
+Output: {"R-EXCL15":{"when":{"fact":"undefined","op":"is_missing"},"then":{"decision":"HOLD","reason":"MULE_ACTIVITY","freeze":false},"stop":false}}
+
+Input: {"R-INC15": "If the number of distinct sender accounts transferring to the same payee account in the past 15 minutes, including this event, is 3 or more, hold it for the analysts as mule activity, and keep checking the rest."}
+Output: {"R-INC15":{"when":{"fact":"f.senders_15m","op":"gte","value":3},"then":{"decision":"HOLD","reason":"MULE_ACTIVITY","freeze":false},"stop":false}}
 
 Known Event fields:
 """
@@ -233,6 +247,38 @@ def _make_vertex_caller(api_key, model, thinking_level, timeout_s):
 
 
 _QUOTED_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+_EXC_CURRENT = re.compile(
+    r"\b(?:excluding|not counting|without counting|not including|without including)\s+(?:this|the\s+current|current)\b"
+    r"|\b(?:does\s+not|doesn't)\s+(?:count|include)\s+(?:this|the\s+current|current)\b"
+    r"|\b(?:this|the\s+current|current)\s+(?:one|payment|event|transfer|transaction)\s+(?:does\s+not|doesn't)\s+count\b"
+)
+_INC_CURRENT = re.compile(
+    r"\binclud(?:es?|ing)\s+(?:this|the\s+current)\b"
+    r"|\b(?:this|the\s+current|current)\s+(?:one|payment|event|transfer|transaction)\s+(?:also\s+)?counts\b"
+    r"|\bcounting\s+(?:this|the\s+current)\b"
+)
+_INC_TO_EXC = {"f.senders_to_cp_60m": "f.payers_60m", "f.out_sum_30m_inc": "f.out_sum_30m"}
+_EXC_TO_INC = {"f.payers_60m": "f.senders_to_cp_60m", "f.out_sum_30m": "f.out_sum_30m_inc"}
+
+
+def _reconcile_current_scope(rule_obj, masked_text):
+    """Prevent single-leaf include/exclude-current rolling feature substitution."""
+    when = rule_obj.get("when")
+    if not isinstance(when, dict) or "fact" not in when:
+        return rule_obj
+    spec = WINDOW_BY_NAME.get(when["fact"])
+    if spec is None:
+        return rule_obj
+    low = masked_text.lower()
+    has_exc = bool(_EXC_CURRENT.search(low))
+    has_inc = (not has_exc) and bool(_INC_CURRENT.search(low))
+    if spec.include_current and has_exc:
+        replacement = _INC_TO_EXC.get(when["fact"], "undefined")
+        return {**rule_obj, "when": {**when, "fact": replacement}}
+    if not spec.include_current and has_inc:
+        replacement = _EXC_TO_INC.get(when["fact"], "undefined")
+        return {**rule_obj, "when": {**when, "fact": replacement}}
+    return rule_obj
 
 
 def _mask_quotes(text):
@@ -295,6 +341,7 @@ def _build_chained_translator(callers):
                 for caller in callers:
                     try:
                         rule_obj = await caller(client, system_text, rule_id, masked_text)
+                        rule_obj = _reconcile_current_scope(rule_obj, masked_text)
                         rule_obj = _unmask_ast(rule_obj, quotes)
                         _validate_single_translation(rule_obj)
                         _cache_put(text_cache, text, rule_obj)
