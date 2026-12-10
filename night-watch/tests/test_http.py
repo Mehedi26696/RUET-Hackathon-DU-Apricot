@@ -23,6 +23,9 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
     async def test_health_and_invalid_bodies(self):
         async with self.client.get("/health") as reply:
             self.assertEqual((reply.status, await reply.json()), (200, {"status": "ok"}))
+        for path in ("/docs", "/openapi.json"):
+            async with self.client.get(path) as reply:
+                self.assertEqual(reply.status, 404)
         for raw in (b"broken", b"[]", b'{"seq":NaN}', b'null', b'\xff'):
             with self.subTest(body=raw):
                 async with self.client.post("/decide", data=raw) as reply:

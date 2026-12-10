@@ -1,4 +1,5 @@
 import json
+import os
 
 from aiohttp import web
 
@@ -80,6 +81,7 @@ def create_app(compiler=None):
 
     app.router.add_get("/health", health)
     app.router.add_post("/decide", decide)
-    app.router.add_get("/openapi.json", openapi)
-    app.router.add_get("/docs", swagger)
+    if os.getenv("NIGHTWATCH_ENABLE_DOCS") == "1":
+        app.router.add_get("/openapi.json", openapi)
+        app.router.add_get("/docs", swagger)
     return app
