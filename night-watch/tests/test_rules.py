@@ -100,7 +100,7 @@ class DeskRules(unittest.TestCase):
         compiled = compile_rules(rules)
         self.assertEqual(compiled.facts, ("event.amount", "txn.hour"))
         self.assertEqual(compiled.evaluate({"event.amount": 4, "txn.hour": 10}),
-                         ("DECLINE", ["MULE_ACTIVITY", "CARD_TESTING"], ["prior", "a", "b"], True))
+                         ("DECLINE", ["CARD_TESTING"], ["prior", "a", "b"], True))
         self.assertEqual(compiled.evaluate({"event.amount": 0, "txn.hour": 10})[:3],
                          ("HOLD", ["MULE_ACTIVITY"], ["after"]))
         self.assertEqual(compiled.evaluate({}), ("APPROVE", ["NONE"], [], False))

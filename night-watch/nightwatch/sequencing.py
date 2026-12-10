@@ -40,7 +40,8 @@ class Session:
 
     async def submit(self, event):
         seq = event["seq"]
-        digest = hashlib.sha256(json.dumps(event, sort_keys=True, separators=(",", ":")).encode()).digest()
+        canonical = {k: v for k, v in event.items() if k != "received_at"}
+        digest = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).digest()
         if seq in self.completed:
             original, reply = self.completed[seq]
             return reply if original == digest else conflict("PAYLOAD_MISMATCH")

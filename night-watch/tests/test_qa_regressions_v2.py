@@ -149,3 +149,40 @@ class QARegressionTestsV2(unittest.IsolatedAsyncioTestCase):
         st_stale, body_stale = await svc.decide(_ev("s-extra", 2, "BILL_PAY", customer=_customer(), account_id="A-1",
                                                     amount=50, biller_category="GAS"))
         self.assertEqual((st_stale, body_stale), (409, {"error": "STALE_SEQ"}))
+
+    async def test_author_clarifications_winning_decision_reasons_and_received_at_duplicates(self):
+        svc = Service(RuleCompiler())
+        await svc.decide(_start("s-clar", rules=[
+            {"id": "R-HOLD", "priority": 1, "enabled": True,
+             "text": "If the amount is at least 50 Taka, hold it for the analysts as mule activity, and keep checking the rest."},
+            {"id": "R-DEC-1", "priority": 2, "enabled": True,
+             "text": "If the amount is at least 50 Taka, decline it as card testing, and keep checking the rest."},
+            {"id": "R-DEC-2", "priority": 3, "enabled": True,
+             "text": "If the amount is at least 50 Taka, decline it as an account takeover, and keep checking the rest."},
+        ]))
+        ev2 = _ev("s-clar", 2, amount=100)
+        st, body = await svc.decide(ev2)
+        self.assertEqual(st, 200)
+        self.assertEqual(body["decision"], "DECLINE")
+        self.assertEqual(body["matched_rules"], ["R-HOLD", "R-DEC-1", "R-DEC-2"])
+        # Only reasons from winning decision (DECLINE), not from HOLD!
+        self.assertEqual(body["reason_codes"], ["CARD_TESTING", "ACCOUNT_TAKEOVER"])
+
+        # Duplicate with a different received_at must return exact same cached response
+        dup_ev2 = {**ev2, "received_at": "2026-12-10T23:59:59+06:00"}
+        self.assertEqual(await svc.decide(dup_ev2), (200, body))
+
+        # Changing any non-received_at payload field is still PAYLOAD_MISMATCH
+        diff_ev2 = {**ev2, "amount": 101}
+        self.assertEqual(await svc.decide(diff_ev2), (409, {"error": "PAYLOAD_MISMATCH"}))
+
+        # Winning DECLINE with reason NONE must return ["NONE"], NOT lower HOLD rule's reason
+        await svc.decide(_start("s-clar-none", rules=[
+            {"id": "R-HOLD", "priority": 1, "enabled": True,
+             "text": "If the amount is at least 50 Taka, hold it for the analysts as mule activity, and keep checking the rest."},
+            {"id": "R-DEC-NONE", "priority": 2, "enabled": True,
+             "text": "If the amount is at least 50 Taka, decline it with no fraud reason, and keep checking the rest."},
+        ]))
+        st_n, body_n = await svc.decide(_ev("s-clar-none", 2, amount=100))
+        self.assertEqual((st_n, body_n["decision"], body_n["reason_codes"], body_n["matched_rules"]),
+                         (200, "DECLINE", ["NONE"], ["R-HOLD", "R-DEC-NONE"]))

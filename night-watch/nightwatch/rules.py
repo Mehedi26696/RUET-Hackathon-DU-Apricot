@@ -73,21 +73,20 @@ class Ruleset:
 
     def evaluate(self, values):
         ranks = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
-        decision = "APPROVE"
-        reasons = []
-        matched = []
-        freeze = False
+        matched_rules = []
         for rule in self.rules:
             if not rule.when.matches(values):
                 continue
-            matched.append(rule.id)
-            if ranks[rule.decision] > ranks[decision]:
-                decision = rule.decision
-            if rule.reason != "NONE" and rule.reason not in reasons:
-                reasons.append(rule.reason)
-            freeze |= rule.freeze
+            matched_rules.append(rule)
             if rule.stop:
                 break
-        if not matched:
+        if not matched_rules:
             return self.default["decision"], [self.default["reason"]], [], False
+        decision = max((r.decision for r in matched_rules), key=ranks.__getitem__)
+        reasons = []
+        for rule in matched_rules:
+            if rule.decision == decision and rule.reason != "NONE" and rule.reason not in reasons:
+                reasons.append(rule.reason)
+        freeze = decision == "DECLINE" and any(r.decision == "DECLINE" and r.freeze for r in matched_rules)
+        matched = [r.id for r in matched_rules]
         return decision, reasons or ["NONE"], matched, freeze
