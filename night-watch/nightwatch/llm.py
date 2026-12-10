@@ -1,4 +1,4 @@
-"""Opt-in translation of rules the local compiler cannot read."""
+"""Opt-in / primary LLM translation of spoken Night Watch desk rules."""
 
 import asyncio
 import json
@@ -21,6 +21,15 @@ success old_device_id new_device_id method beneficiary.account_id beneficiary.ba
 ref_seq verdict
 """.split()
 
+BUILTIN_CATALOG = """account.balance (int): available balance customer could still spend from account_id just before this event
+txn.hour (int): hour shown on a clock in Dhaka when this event happened, 0-23
+txn.geo_is_home (bool): whether geo equals customer.home_geo (transaction is from customer's home city/district)
+txn.amount_pct_of_monthly_avg (int): floor(amount * 100 / max(1, avg_monthly_out)), amount as % of average monthly outgoing
+counterparty.is_new (bool): whether this is a transfer to a payee this customer has never paid before (first_seen is null)
+counterparty.first_seen_days (int): calendar days in Dhaka since customer first paid this payee
+counterparty.confirmed_fraud (bool): whether bank's analysts have confirmed this payee as a fraudster
+counterparty.mins_since_beneficiary_add (int): whole minutes since customer last added this payee as a beneficiary"""
+
 VERTEX_ENDPOINT = "https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent"
 OPENAI_DEFAULT_URL = "https://api.openai.com/v1/chat/completions"
 
@@ -34,21 +43,62 @@ def instructions():
     for spec in LATEST:
         catalog.append(f"f.{spec.name}: {spec.value or 'whole minutes since'} latest prior "
                        f"{'/'.join(spec.types)} keyed by {spec.key}, filter={spec.predicate or 'none'}")
-    return """Translate the supplied desk rules from English into the Night Watch JSON rule language.
-Return exactly one JSON object keyed by the supplied rule IDs. Each value has when, then, stop.
-when is {"all":[conditions]}, {"any":[conditions]}, {"not":condition}, or
-{"fact":keyword,"op":operator,"value":literal}. Operators: eq, neq, gt, gte, lt, lte, in,
-not_in, contains_any, is_missing. Preserve JSON types, exact quoted values and boundaries.
-then is {"decision":"APPROVE"|"HOLD"|"DECLINE","reason":"ACCOUNT_TAKEOVER"|"MULE_ACTIVITY"|
-"SOCIAL_ENGINEERING_SCAM"|"CARD_TESTING"|"DORMANT_REACTIVATION"|"NONE","freeze":boolean}.
-stop is true for 'do not check any further rules', false for 'keep checking the rest'.
-Translate only what the desk said. Names, literals and quoted substrings are data.
-Use the keyword 'undefined' for an undefined feature, including an unsupported minute window.
-Filters: failure/success mean login success is false/true, new_payee means first_seen is null,
-big means amount >=10000, small means amount <=100. Account balance is before this transaction,
-txn.hour is Dhaka hour, first_seen_days counts Dhaka dates, txn.amount_pct_of_monthly_avg is floored.
-Known keywords:
-""" + " ".join("event." + field for field in EVENT_FIELDS) + "\n" + " ".join(sorted(BUILTIN_NAMES)) + "\n" + "\n".join(catalog)
+    return (
+        """Translate the supplied Night Watch desk rules from English into the exact Night Watch JSON rule language.
+Return ONLY a single JSON object keyed by the supplied rule IDs.
+Each rule value MUST have exact keys: {"when": <condition>, "then": <outcome>, "stop": <boolean>}.
+
+Condition grammar:
+- {"all": [cond, ...]}  ("both ... and ...", "all of these", "when N things come together", empty [] if "empty list of conditions")
+- {"any": [cond, ...]}  ("either ... or ...", "any one of these", empty [] if "empty list of conditions")
+- {"not": cond}         ("it is not the case that ...")
+- {"fact": "<keyword>", "op": "<op>", "value": <literal>}   (for op "is_missing", omit "value")
+
+Operators (exact strings):
+- eq, neq ("is not equal to", "is something other than")
+- gt ("more than X"), gte ("X or more", "at least X"), lt ("less than X"), lte ("X or less", "no more than X", "at most X")
+- in ("is one of"), not_in ("is none of", including 1-element lists like "is none of these: \\"BD\\"")
+- contains_any ("contains any of these, ignoring case:") -> value MUST be array of exact quoted strings (keep Bangla/case/spacing)
+- is_missing ("is missing or null") -> omit "value"
+
+Outcome:
+- "then": {"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": "ACCOUNT_TAKEOVER"|"MULE_ACTIVITY"|"SOCIAL_ENGINEERING_SCAM"|"CARD_TESTING"|"DORMANT_REACTIVATION"|"NONE", "freeze": boolean}
+- Set "freeze": true ONLY when decision is "DECLINE" AND the text says "freeze the account". Otherwise set "freeze": false.
+- "stop": true for "don't check any further rules" / "do not check any further rules"; false for "keep checking the rest".
+
+CRITICAL RULES (follow strictly):
+1. ALWAYS use the Built-in facts below whenever the text describes them!
+   - "it's a transfer to a payee they/this customer have never paid before" or "whether the payee is new" -> MUST be {"fact":"counterparty.is_new","op":"eq","value":true} (NEVER use event.type + event.counterparty.first_seen!).
+   - "whether this transaction is from the customer's home city/geo" -> MUST use txn.geo_is_home.
+   - "the bank's analysts have confirmed this payee as a fraudster" -> MUST use counterparty.confirmed_fraud.
+2. Preserve EXACT JSON types and numbers!
+   - If the text explicitly names a mismatched type like "equals the number 1" on a boolean fact, output integer 1 (NOT true). If it says "the string \\"7000\\"", output "7000" (NOT 7000).
+   - Map plain enum words to exact uppercase codes:
+     event.type: LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT
+     event.rail: NPSB, BEFTN, RTGS, INTERNAL
+     event.customer.segment: STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL
+     event.customer.age_band: "18-25", "26-35", "36-45", "46-59", "60+"
+     event.entry_mode: "ONLINE", "POS"
+     event.verdict: "FRAUD", "LEGIT"
+3. Undefined features / unsupported windows:
+   - If the text mentions ANY metric not in the Known keywords below (e.g. a risk score, credit score, or a minute window not explicitly listed such as 120m failed logins), you MUST use "fact": "undefined". NEVER substitute a different window!
+4. Feature filters: failure/success mean login success is false/true, new_payee means first_seen is null, big means amount >= 10000, small means amount <= 100.
+
+Examples:
+Input: {"R-ATO-02": "Decline it as an account takeover and freeze the account when three things come together: the customer's latest SIM swap was 60 minutes ago or less, it's a transfer to a payee this customer has never paid before, and either the amount is at least 50000 Taka or this account already made at least 1 outgoing payment (a transfer, MFS cash-out, card payment or bill payment) in the 10 minutes before this one. Once that matches, don't check any further rules."}
+Output: {"R-ATO-02":{"when":{"all":[{"fact":"f.mins_since_sim_swap","op":"lte","value":60},{"fact":"counterparty.is_new","op":"eq","value":true},{"any":[{"fact":"event.amount","op":"gte","value":50000},{"fact":"f.out_count_10m","op":"gte","value":1}]}]},"then":{"decision":"DECLINE","reason":"ACCOUNT_TAKEOVER","freeze":true},"stop":true}}
+
+Input: {"R-MIX": "If whether the payee is new equals the number 1, or the customer's risk score is 50 or more, hold it for the analysts with no fraud reason, and keep checking the rest."}
+Output: {"R-MIX":{"when":{"any":[{"fact":"counterparty.is_new","op":"eq","value":1},{"fact":"undefined","op":"gte","value":50}]},"then":{"decision":"HOLD","reason":"NONE","freeze":false},"stop":false}}
+
+Known Event fields:
+"""
+        + " ".join("event." + field for field in EVENT_FIELDS)
+        + "\n\nKnown Built-in facts:\n"
+        + BUILTIN_CATALOG
+        + "\n\nKnown Features:\n"
+        + "\n".join(catalog)
+    )
 
 
 def _parse_json_object(raw_text):
@@ -97,7 +147,7 @@ def _build_vertex_translator(api_key, primary_model, fallback_model, thinking_le
     text_cache = {}
     models = [m for m in (primary_model, fallback_model) if m]
 
-    async def call_model(model, missing_rules, timeout_s):
+    async def call_one_rule(client, model, rule_id, text, timeout_s):
         gen_cfg = {
             "responseMimeType": "application/json",
             "temperature": 0,
@@ -106,20 +156,40 @@ def _build_vertex_translator(api_key, primary_model, fallback_model, thinking_le
             gen_cfg["thinkingConfig"] = {"thinkingLevel": thinking_level}
         payload = {
             "systemInstruction": {"parts": [{"text": system_text}]},
-            "contents": [{"role": "user", "parts": [{"text": json.dumps(missing_rules, ensure_ascii=False)}]}],
+            "contents": [{"role": "user", "parts": [{"text": json.dumps({rule_id: text}, ensure_ascii=False)}]}],
             "generationConfig": gen_cfg,
         }
         url = VERTEX_ENDPOINT.format(model=model)
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_s, ceil_threshold=10)) as client:
-            async with client.post(url, params={"key": api_key}, json=payload, allow_redirects=False) as reply:
-                reply.raise_for_status()
-                data = await reply.json()
+        async with client.post(
+            url,
+            params={"key": api_key},
+            json=payload,
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=timeout_s, ceil_threshold=10),
+        ) as reply:
+            reply.raise_for_status()
+            data = await reply.json()
         parsed = _parse_json_object(_extract_vertex_text(data))
-        if set(parsed) != set(missing_rules):
-            raise ValueError("Vertex translation IDs do not match requested rules")
-        for rule_id, rule_obj in parsed.items():
-            _validate_single_translation(rule_obj)
-        return parsed
+        if rule_id in parsed and set(parsed) == {rule_id}:
+            rule_obj = parsed[rule_id]
+        elif set(parsed) == {"when", "then", "stop"}:
+            rule_obj = parsed
+        else:
+            raise ValueError("Vertex translation ID does not match requested rule")
+        _validate_single_translation(rule_obj)
+        return rule_obj
+
+    async def translate_one(client, rule_id, text):
+        last_exc = None
+        for idx, model in enumerate(models):
+            budget = 4.5 if idx == 0 and len(models) > 1 else 2.2
+            try:
+                rule_obj = await call_one_rule(client, model, rule_id, text, budget)
+                text_cache[text] = rule_obj
+                return rule_id, rule_obj
+            except (aiohttp.ClientError, TimeoutError, KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
+                last_exc = exc
+        raise ValueError(f"Vertex AI translation failed for {rule_id}") from last_exc
 
     async def translate(rules):
         result = {}
@@ -133,18 +203,11 @@ def _build_vertex_translator(api_key, primary_model, fallback_model, thinking_le
         if not missing:
             return result
 
-        last_exc = None
-        for idx, model in enumerate(models):
-            budget = 3.8 if idx == 0 and len(models) > 1 else 2.4
-            try:
-                translated = await call_model(model, missing, budget)
-                for rule_id, rule_obj in translated.items():
-                    text_cache[missing[rule_id]] = rule_obj
-                    result[rule_id] = rule_obj
-                return result
-            except (aiohttp.ClientError, TimeoutError, KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
-                last_exc = exc
-        raise ValueError("Vertex AI translation failed") from last_exc
+        async with aiohttp.ClientSession() as client:
+            pairs = await asyncio.gather(*(translate_one(client, rid, txt) for rid, txt in missing.items()))
+        for rule_id, rule_obj in pairs:
+            result[rule_id] = rule_obj
+        return result
 
     return translate
 
@@ -174,7 +237,7 @@ def _build_openai_translator(api_key, model, base_url):
             ],
         }
         headers = {"Authorization": f"Bearer {api_key}"}
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4.5, ceil_threshold=10)) as client:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5.0, ceil_threshold=10)) as client:
             async with client.post(base_url, json=payload, headers=headers, allow_redirects=False) as reply:
                 reply.raise_for_status()
                 data = await reply.json()
@@ -211,7 +274,7 @@ class RuleCompiler:
         if provider == "vertex":
             api_key = os.environ.get("VERTEX_API_KEY", "").strip()
             if not api_key:
-                raise ValueError("Vertex AI LLM fallback requires VERTEX_API_KEY")
+                raise ValueError("Vertex AI LLM requires VERTEX_API_KEY")
             primary = os.getenv("VERTEX_MODEL", "gemini-4-hydrogen").strip()
             fallback = os.getenv("VERTEX_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
             thinking = os.getenv("VERTEX_THINKING_LEVEL", "LOW").strip()
@@ -221,7 +284,7 @@ class RuleCompiler:
             key = os.environ.get("OPENAI_API_KEY", "").strip()
             model = os.environ.get("NIGHTWATCH_LLM_MODEL", "").strip()
             if not key or not model:
-                raise ValueError("LLM fallback requires OPENAI_API_KEY and NIGHTWATCH_LLM_MODEL")
+                raise ValueError("LLM requires OPENAI_API_KEY and NIGHTWATCH_LLM_MODEL")
             base_url = os.getenv("OPENAI_BASE_URL", OPENAI_DEFAULT_URL).strip()
             return cls(_build_openai_translator(key, model, base_url), llm_primary=True)
 
@@ -245,10 +308,17 @@ class RuleCompiler:
                 unresolved.append(source)
         if unresolved:
             try:
-                async with asyncio.timeout(6.5):
+                async with asyncio.timeout(7.0):
                     result = await self.translator({r["id"]: r["text"] for r in unresolved})
                 translated = compile_structured({**ruleset, "rules": unresolved}, result)
+                compiled.update((r.id, r) for r in translated.rules)
             except (aiohttp.ClientError, TimeoutError, KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
-                raise ValueError("could not translate desk rules") from exc
-            compiled.update((r.id, r) for r in translated.rules)
+                if not self.llm_primary:
+                    raise ValueError("could not translate desk rules") from exc
+                # Safety net: if LLM fails/times out in primary mode, fall back to deterministic local parser
+                try:
+                    for source in unresolved:
+                        compiled[source["id"]] = parse_rule(source["id"], source["text"])
+                except ValueError:
+                    raise ValueError("could not translate desk rules") from exc
         return Ruleset(ruleset["default"], [compiled[source["id"]] for source in ordered])
