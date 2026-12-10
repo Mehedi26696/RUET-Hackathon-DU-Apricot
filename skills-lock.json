@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "skills": {
+    "backend-engineering": {
+      "source": "magnus919/agent-skills",
+      "sourceType": "github",
+      "skillPath": "backend-engineering/SKILL.md",
+      "computedHash": "761416d6270a4c42a1e5891af0a535a1f2894b44f8c379e8f5ac9e7994778bd9"
+    },
+    "code-review": {
+      "source": "magnus919/agent-skills",
+      "sourceType": "github",
+      "skillPath": "code-review/SKILL.md",
+      "computedHash": "8dca0810ba9064ed46aef1a941b85fd091145333687f14dcb1dca7ada90c2755"
+    },
+    "differential-review": {
+      "source": "trailofbits/skills",
+      "sourceType": "github",
+      "skillPath": "plugins/differential-review/skills/differential-review/SKILL.md",
+      "computedHash": "9f254dc8193c5720ff54f0848619713d3cc1093d5d9b606de64d4dee55416b98"
+    },
+    "mutation-testing": {
+      "source": "trailofbits/skills",
+      "sourceType": "github",
+      "skillPath": "plugins/mutation-testing/skills/mutation-testing/SKILL.md",
+      "computedHash": "4b18f4e1b2165759b2bf1decd4f57743d66c1b4516e4623f05d0738a078a5475"
+    },
+    "property-based-testing": {
+      "source": "trailofbits/skills",
+      "sourceType": "github",
+      "skillPath": "plugins/property-based-testing/skills/property-based-testing/SKILL.md",
+      "computedHash": "47a3aa897f836b327698a900d4bc38bed802406b902db1301f64a3e76c6e87d2"
+    },
+    "qa-methodology": {
+      "source": "magnus919/agent-skills",
+      "sourceType": "github",
+      "skillPath": "qa-methodology/SKILL.md",
+      "computedHash": "c6960f190612d7f9c088033de4a52af54a4fc8767081cbf644c496a67585ab1b"
+    },
+    "secure-software-engineering": {
+      "source": "magnus919/agent-skills",
+      "sourceType": "github",
+      "skillPath": "secure-software-engineering/SKILL.md",
+      "computedHash": "7cef48a81c5a86d1b337c6886e5a248591e3f22c82a55077dfad5beb4355ca1d"
+    },
+    "spec-to-code-compliance": {
+      "source": "trailofbits/skills",
+      "sourceType": "github",
+      "skillPath": "plugins/spec-to-code-compliance/skills/spec-to-code-compliance/SKILL.md",
+      "computedHash": "92b36a27ccaf00b20fa1682131b42b43c5df329f0c638180eeb0bdc13c5111ce"
+    },
+    "supply-chain-risk-auditor": {
+      "source": "trailofbits/skills",
+      "sourceType": "github",
+      "skillPath": "plugins/supply-chain-risk-auditor/skills/supply-chain-risk-auditor/SKILL.md",
+      "computedHash": "e6d82cea342371dfd421021d6ef97e6cf498c12fca0430d75c350f07d7405570"
+    },
+    "systematic-debugging": {
+      "source": "magnus919/agent-skills",
+      "sourceType": "github",
+      "skillPath": "systematic-debugging/SKILL.md",
+      "computedHash": "fc58cdc49b8e9715a350f718cc43fe650aa6ab65786f7524616e3face49bd22e"
+    },
+    "verification-methodology": {
+      "source": "magnus919/agent-skills",
+      "sourceType": "github",
+      "skillPath": "verification-methodology/SKILL.md",
+      "computedHash": "1dd60044dd01ddeb1926c057edbbe6f024a56a4243a61228267c1ce11c98bfdc"
+    }
+  }
+}
