@@ -1,4 +1,4 @@
-"""Opt-in / primary LLM translation of spoken Night Watch desk rules."""
+"""Multi-provider LLM translation of spoken Night Watch desk rules with automatic fallback."""
 
 import asyncio
 import json
@@ -9,7 +9,7 @@ import aiohttp
 
 from .compiler import compile_structured, condition_from_json, ordered_rules
 from .english import REASONS, parse_rule
-from .features import BUILTIN_NAMES, LATEST, WINDOWS
+from .features import LATEST, WINDOWS
 from .rules import Ruleset
 
 EVENT_FIELDS = """
@@ -31,6 +31,7 @@ counterparty.confirmed_fraud (bool): whether bank's analysts have confirmed this
 counterparty.mins_since_beneficiary_add (int): whole minutes since customer last added this payee as a beneficiary"""
 
 VERTEX_ENDPOINT = "https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent"
+DEEPSEEK_DEFAULT_URL = "https://api.deepseek.com/chat/completions"
 OPENAI_DEFAULT_URL = "https://api.openai.com/v1/chat/completions"
 
 
@@ -130,6 +131,17 @@ def _validate_single_translation(rule):
     condition_from_json(rule["when"])
 
 
+def _extract_rule_obj(parsed, rule_id):
+    if rule_id in parsed and set(parsed) == {rule_id}:
+        rule_obj = parsed[rule_id]
+    elif set(parsed) == {"when", "then", "stop"}:
+        rule_obj = parsed
+    else:
+        raise ValueError("translation ID does not match requested rule")
+    _validate_single_translation(rule_obj)
+    return rule_obj
+
+
 def _extract_vertex_text(data):
     candidate = data["candidates"][0]
     finish = candidate.get("finishReason")
@@ -142,12 +154,45 @@ def _extract_vertex_text(data):
     return "".join(texts)
 
 
-def _build_vertex_translator(api_key, primary_model, fallback_model, thinking_level):
-    system_text = instructions()
-    text_cache = {}
-    models = [m for m in (primary_model, fallback_model) if m]
+def _make_deepseek_caller(api_key, model, base_url, reasoning_effort, timeout_s):
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
-    async def call_one_rule(client, model, rule_id, text, timeout_s):
+    async def call_one(client, system_text, rule_id, text):
+        payload = {
+            "model": model,
+            "response_format": {"type": "json_object"},
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": system_text},
+                {"role": "user", "content": json.dumps({rule_id: text}, ensure_ascii=False)},
+            ],
+        }
+        effort = (reasoning_effort or "").strip().lower()
+        if effort in ("none", "disabled", "off"):
+            payload["thinking"] = {"type": "disabled"}
+        elif effort in ("low", "high", "max"):
+            payload["reasoning_effort"] = effort
+        async with client.post(
+            base_url,
+            json=payload,
+            headers=headers,
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=timeout_s, ceil_threshold=10),
+        ) as reply:
+            reply.raise_for_status()
+            data = await reply.json()
+        choice = data["choices"][0]
+        if choice.get("finish_reason") not in ("stop", None):
+            raise ValueError("incomplete DeepSeek output")
+        return _extract_rule_obj(_parse_json_object(choice["message"]["content"]), rule_id)
+
+    return call_one
+
+
+def _make_vertex_caller(api_key, model, thinking_level, timeout_s):
+    url = VERTEX_ENDPOINT.format(model=model)
+
+    async def call_one(client, system_text, rule_id, text):
         gen_cfg = {
             "responseMimeType": "application/json",
             "temperature": 0,
@@ -159,7 +204,6 @@ def _build_vertex_translator(api_key, primary_model, fallback_model, thinking_le
             "contents": [{"role": "user", "parts": [{"text": json.dumps({rule_id: text}, ensure_ascii=False)}]}],
             "generationConfig": gen_cfg,
         }
-        url = VERTEX_ENDPOINT.format(model=model)
         async with client.post(
             url,
             params={"key": api_key},
@@ -169,27 +213,26 @@ def _build_vertex_translator(api_key, primary_model, fallback_model, thinking_le
         ) as reply:
             reply.raise_for_status()
             data = await reply.json()
-        parsed = _parse_json_object(_extract_vertex_text(data))
-        if rule_id in parsed and set(parsed) == {rule_id}:
-            rule_obj = parsed[rule_id]
-        elif set(parsed) == {"when", "then", "stop"}:
-            rule_obj = parsed
-        else:
-            raise ValueError("Vertex translation ID does not match requested rule")
-        _validate_single_translation(rule_obj)
-        return rule_obj
+        return _extract_rule_obj(_parse_json_object(_extract_vertex_text(data)), rule_id)
+
+    return call_one
+
+
+def _build_chained_translator(callers):
+    """Parallel per-rule translator with ordered provider fallback and validated text cache."""
+    system_text = instructions()
+    text_cache = {}
 
     async def translate_one(client, rule_id, text):
         last_exc = None
-        for idx, model in enumerate(models):
-            budget = 4.5 if idx == 0 and len(models) > 1 else 2.2
+        for caller in callers:
             try:
-                rule_obj = await call_one_rule(client, model, rule_id, text, budget)
+                rule_obj = await caller(client, system_text, rule_id, text)
                 text_cache[text] = rule_obj
                 return rule_id, rule_obj
             except (aiohttp.ClientError, TimeoutError, KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
                 last_exc = exc
-        raise ValueError(f"Vertex AI translation failed for {rule_id}") from last_exc
+        raise ValueError(f"all LLM providers failed for {rule_id}") from last_exc
 
     async def translate(rules):
         result = {}
@@ -212,50 +255,6 @@ def _build_vertex_translator(api_key, primary_model, fallback_model, thinking_le
     return translate
 
 
-def _build_openai_translator(api_key, model, base_url):
-    system_text = instructions()
-    text_cache = {}
-
-    async def translate(rules):
-        result = {}
-        missing = {}
-        for rule_id, text in rules.items():
-            cached = text_cache.get(text)
-            if cached is not None:
-                result[rule_id] = cached
-            else:
-                missing[rule_id] = text
-        if not missing:
-            return result
-
-        payload = {
-            "model": model,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system_text},
-                {"role": "user", "content": json.dumps(missing, ensure_ascii=False)},
-            ],
-        }
-        headers = {"Authorization": f"Bearer {api_key}"}
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5.0, ceil_threshold=10)) as client:
-            async with client.post(base_url, json=payload, headers=headers, allow_redirects=False) as reply:
-                reply.raise_for_status()
-                data = await reply.json()
-        choice = data["choices"][0]
-        if choice.get("finish_reason") not in ("stop", None):
-            raise ValueError("incomplete model output")
-        parsed = _parse_json_object(choice["message"]["content"])
-        if set(parsed) != set(missing):
-            raise ValueError("OpenAI translation IDs do not match requested rules")
-        for rule_id, rule_obj in parsed.items():
-            _validate_single_translation(rule_obj)
-            text_cache[missing[rule_id]] = rule_obj
-            result[rule_id] = rule_obj
-        return result
-
-    return translate
-
-
 class RuleCompiler:
     def __init__(self, translator=None, *, llm_primary=False):
         self.translator = translator
@@ -263,32 +262,40 @@ class RuleCompiler:
 
     @classmethod
     def from_env(cls):
-        provider = os.getenv("NIGHTWATCH_LLM_PROVIDER", "").strip().lower()
-        if not provider and os.getenv("VERTEX_API_KEY"):
-            provider = "vertex"
-        if not provider and os.getenv("OPENAI_API_KEY") and os.getenv("NIGHTWATCH_LLM_MODEL"):
-            provider = "openai"
-        if not provider:
+        callers = []
+        provider_pref = os.getenv("NIGHTWATCH_LLM_PROVIDER", "").strip().lower()
+
+        # 1. DeepSeek (primary when DEEPSEEK_API_KEY is configured)
+        ds_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+        if ds_key and provider_pref not in ("vertex_only", "openai_only"):
+            ds_model = os.getenv("DEEPSEEK_MODEL", "deepseek-flash").strip()
+            ds_url = os.getenv("DEEPSEEK_BASE_URL", DEEPSEEK_DEFAULT_URL).strip()
+            ds_effort = os.getenv("DEEPSEEK_REASONING_EFFORT", "none").strip()
+            callers.append(_make_deepseek_caller(ds_key, ds_model, ds_url, ds_effort, timeout_s=3.2))
+
+        # 2. OpenAI-compatible (if explicitly configured via OPENAI_API_KEY + NIGHTWATCH_LLM_MODEL)
+        oa_key = os.getenv("OPENAI_API_KEY", "").strip()
+        oa_model = os.getenv("NIGHTWATCH_LLM_MODEL", "").strip()
+        if oa_key and oa_model and provider_pref not in ("vertex_only",):
+            oa_url = os.getenv("OPENAI_BASE_URL", OPENAI_DEFAULT_URL).strip()
+            callers.append(_make_deepseek_caller(oa_key, oa_model, oa_url, "", timeout_s=3.5))
+
+        # 3. Vertex AI Express (primary if no DeepSeek/OpenAI, otherwise automatic fallback!)
+        vtx_key = os.getenv("VERTEX_API_KEY", "").strip()
+        if vtx_key and provider_pref not in ("deepseek_only", "openai_only"):
+            vtx_primary = os.getenv("VERTEX_MODEL", "gemini-3.5-flash-lite").strip()
+            vtx_fallback = os.getenv("VERTEX_FALLBACK_MODEL", "gemini-4-hydrogen").strip()
+            vtx_thinking = os.getenv("VERTEX_THINKING_LEVEL", "LOW").strip()
+            if vtx_primary:
+                t_primary = 2.2 if "lite" in vtx_primary.lower() else 3.2
+                callers.append(_make_vertex_caller(vtx_key, vtx_primary, vtx_thinking, timeout_s=t_primary))
+            if vtx_fallback and vtx_fallback != vtx_primary:
+                t_fb = 2.2 if "lite" in vtx_fallback.lower() else 3.0
+                callers.append(_make_vertex_caller(vtx_key, vtx_fallback, vtx_thinking, timeout_s=t_fb))
+
+        if not callers:
             return cls()
-
-        if provider == "vertex":
-            api_key = os.environ.get("VERTEX_API_KEY", "").strip()
-            if not api_key:
-                raise ValueError("Vertex AI LLM requires VERTEX_API_KEY")
-            primary = os.getenv("VERTEX_MODEL", "gemini-4-hydrogen").strip()
-            fallback = os.getenv("VERTEX_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
-            thinking = os.getenv("VERTEX_THINKING_LEVEL", "LOW").strip()
-            return cls(_build_vertex_translator(api_key, primary, fallback, thinking), llm_primary=True)
-
-        if provider in ("openai", "openai_compat", "deepseek"):
-            key = os.environ.get("OPENAI_API_KEY", "").strip()
-            model = os.environ.get("NIGHTWATCH_LLM_MODEL", "").strip()
-            if not key or not model:
-                raise ValueError("LLM requires OPENAI_API_KEY and NIGHTWATCH_LLM_MODEL")
-            base_url = os.getenv("OPENAI_BASE_URL", OPENAI_DEFAULT_URL).strip()
-            return cls(_build_openai_translator(key, model, base_url), llm_primary=True)
-
-        raise ValueError(f"Unsupported NIGHTWATCH_LLM_PROVIDER: {provider}")
+        return cls(_build_chained_translator(callers), llm_primary=True)
 
     async def __call__(self, ruleset):
         ordered = ordered_rules(ruleset)
@@ -315,7 +322,7 @@ class RuleCompiler:
             except (aiohttp.ClientError, TimeoutError, KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
                 if not self.llm_primary:
                     raise ValueError("could not translate desk rules") from exc
-                # Safety net: if LLM fails/times out in primary mode, fall back to deterministic local parser
+                # Safety net: if all LLM providers fail/time out, fall back to deterministic local parser
                 try:
                     for source in unresolved:
                         compiled[source["id"]] = parse_rule(source["id"], source["text"])
