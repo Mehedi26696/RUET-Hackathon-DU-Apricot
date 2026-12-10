@@ -78,6 +78,8 @@ CRITICAL RULES (follow strictly):
    - "it's a transfer to a payee they/this customer have never paid before" or "whether the payee is new" -> MUST be {"fact":"counterparty.is_new","op":"eq","value":true} (NEVER use event.type + event.counterparty.first_seen!).
    - "whether this transaction is from the customer's home city/geo" -> MUST use txn.geo_is_home.
    - "the bank's analysts have confirmed this payee as a fraudster" -> MUST use counterparty.confirmed_fraud.
+   - "the memo" / "the transfer memo" (on the current event) -> MUST be event.memo (use f.last_memo ONLY for "latest earlier transfer").
+   - Quoted tokens like "__Q0__", "__Q1__" are opaque literal strings: copy them verbatim into "value" without interpreting them.
 2. Preserve EXACT JSON types and numbers!
    - If the text explicitly names a mismatched type like "equals the number 1" on a boolean fact, output integer 1 (NOT true). If it says "the string \\"7000\\"", output "7000" (NOT 7000).
    - Map plain enum words to exact uppercase codes:
@@ -229,6 +231,42 @@ def _make_vertex_caller(api_key, model, thinking_level, timeout_s):
     return call_one
 
 
+_QUOTED_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+
+
+def _mask_quotes(text):
+    """Replace double-quoted data literals with inert tokens before sending to any LLM."""
+    prefix = "__Q"
+    while prefix in text:
+        prefix += "X"
+    quotes = {}
+
+    def repl(match):
+        raw = match.group(0)
+        try:
+            decoded = json.loads(raw)
+        except ValueError:
+            decoded = raw[1:-1]
+        token = f"{prefix}{len(quotes)}__"
+        quotes[token] = decoded
+        return f'"{token}"'
+
+    return _QUOTED_LITERAL.sub(repl, text), quotes
+
+
+def _unmask_ast(obj, quotes):
+    """Restore original data literals verbatim inside the compiled JSON AST."""
+    if not quotes:
+        return obj
+    if isinstance(obj, str):
+        return quotes.get(obj, obj)
+    if isinstance(obj, list):
+        return [_unmask_ast(item, quotes) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _unmask_ast(v, quotes) for k, v in obj.items()}
+    return obj
+
+
 def _cache_put(cache, text, rule_obj):
     if text not in cache and len(cache) >= MAX_TEXT_CACHE_ENTRIES:
         cache.pop(next(iter(cache)), None)
@@ -241,10 +279,13 @@ def _build_chained_translator(callers):
     text_cache = {}
 
     async def translate_one(client, rule_id, text, partial_sink):
+        masked_text, quotes = _mask_quotes(text)
         last_exc = None
         for caller in callers:
             try:
-                rule_obj = await caller(client, system_text, rule_id, text)
+                rule_obj = await caller(client, system_text, rule_id, masked_text)
+                rule_obj = _unmask_ast(rule_obj, quotes)
+                _validate_single_translation(rule_obj)
                 _cache_put(text_cache, text, rule_obj)
                 if partial_sink is not None:
                     partial_sink[rule_id] = rule_obj
