@@ -194,8 +194,9 @@ def _build_openai_translator(api_key, model, base_url):
 
 
 class RuleCompiler:
-    def __init__(self, translator=None):
+    def __init__(self, translator=None, *, llm_primary=False):
         self.translator = translator
+        self.llm_primary = llm_primary
 
     @classmethod
     def from_env(cls):
@@ -214,7 +215,7 @@ class RuleCompiler:
             primary = os.getenv("VERTEX_MODEL", "gemini-4-hydrogen").strip()
             fallback = os.getenv("VERTEX_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
             thinking = os.getenv("VERTEX_THINKING_LEVEL", "LOW").strip()
-            return cls(_build_vertex_translator(api_key, primary, fallback, thinking))
+            return cls(_build_vertex_translator(api_key, primary, fallback, thinking), llm_primary=True)
 
         if provider in ("openai", "openai_compat", "deepseek"):
             key = os.environ.get("OPENAI_API_KEY", "").strip()
@@ -222,19 +223,16 @@ class RuleCompiler:
             if not key or not model:
                 raise ValueError("LLM fallback requires OPENAI_API_KEY and NIGHTWATCH_LLM_MODEL")
             base_url = os.getenv("OPENAI_BASE_URL", OPENAI_DEFAULT_URL).strip()
-            return cls(_build_openai_translator(key, model, base_url))
+            return cls(_build_openai_translator(key, model, base_url), llm_primary=True)
 
         raise ValueError(f"Unsupported NIGHTWATCH_LLM_PROVIDER: {provider}")
 
     async def __call__(self, ruleset):
         ordered = ordered_rules(ruleset)
         compiled, unresolved = {}, []
-        # A configured LLM is the default compiler. The local parser remains
-        # available when no provider credentials are configured.
-        llm_primary = self.translator is not None
         for source in ordered:
             rule_id = source["id"]
-            if llm_primary:
+            if self.llm_primary:
                 if self.translator is None:
                     raise ValueError("LLM primary requires an enabled LLM translator")
                 unresolved.append(source)
