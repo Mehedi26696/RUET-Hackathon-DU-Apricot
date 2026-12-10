@@ -1,63 +1,40 @@
-# Night Watch
+# Night Watch Service
 
-Python 3.12 HTTP service for the Night Watch event decision API.
+Python 3.12 `aiohttp` implementation of the Night Watch real-time banking fraud rule engine. See the repository root [README.md](../README.md) for full architecture, failover topology, security controls, and credits.
 
-## Run locally (Windows PowerShell)
+## Run Locally
 
-From this directory:
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m nightwatch
+```bash
+python3 -m venv .venv
+source .venv/bin/activate          # Windows PowerShell: .\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python -m nightwatch
 ```
 
-The API listens on `http://localhost:8000` by default. Open Swagger UI at
-<http://localhost:8000/docs>. The raw OpenAPI document is at
-<http://localhost:8000/openapi.json>, and the health check is at
-<http://localhost:8000/health>.
+The API listens on `http://0.0.0.0:8000` by default and exposes `GET /health` and `POST /decide`.
+Set `NIGHTWATCH_ENABLE_DOCS=1` only if you want local Swagger UI at `/docs` and `/openapi.json`.
 
-Swagger UI loads its interface assets from unpkg, so viewing the interactive
-documentation requires an internet connection. The API itself runs locally.
+## LLM Rule Compilation Configuration
 
-## Configure Gemini rule translation
+Copy `.env.example` to `.env` and export the relevant environment variables:
 
-If `VERTEX_API_KEY` is set, the service uses Vertex AI to translate every
-ruleset by default. No `NIGHTWATCH_LLM_PRIMARY` or fallback toggle is needed.
-The local parser is used when no LLM provider credentials are configured.
+- **Primary (DeepSeek):** `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL=deepseek-flash`, `DEEPSEEK_REASONING_EFFORT=none`
+- **Fallback (Vertex AI Express):** `VERTEX_API_KEY`, `VERTEX_MODEL=gemini-3.5-flash-lite`, `VERTEX_FALLBACK_MODEL=gemini-4-hydrogen`, `VERTEX_THINKING_LEVEL=LOW`
+- **Local deterministic fallback only:** leave provider keys unset or set `NIGHTWATCH_LLM_PROVIDER=local_only`
 
-For local development, copy `.env.example` to `.env`, add your Vertex API key,
-and export the values before starting the service. PowerShell does not load
-`.env` files automatically; set the key in that terminal with:
+When multiple providers are configured, `RuleCompiler.from_env()` automatically chains DeepSeek -> Vertex primary -> Vertex fallback -> local deterministic parser (`english.py`) with quoted-literal prompt-injection masking, single-flight deduplication, and request-arrival deadline budgeting.
 
-```powershell
-$env:VERTEX_API_KEY = "your-vertex-api-key"
-```
+## Tests, Replay, and Benchmark
 
-The Vertex model can be selected with `VERTEX_MODEL` (defaults to
-`gemini-4-hydrogen`); `VERTEX_FALLBACK_MODEL` is used if the first model fails.
-
-## Replay the sample
-
-Keep the service running, open a second PowerShell window in this directory,
-and run:
-
-```powershell
-.\.venv\Scripts\python.exe tools\replay.py --url http://127.0.0.1:8000
-```
-
-## Run tests and benchmark
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-.\.venv\Scripts\python.exe tools\benchmark.py --url http://127.0.0.1:8000
+```bash
+python -m unittest discover -s tests -v
+python tools/replay.py --url http://127.0.0.1:8000
+python tools/benchmark.py --url http://127.0.0.1:8000
 ```
 
 ## Docker
 
-From this directory, build and run the service:
-
-```powershell
+```bash
 docker build -t night-watch .
-docker run --rm -p 8000:8000 night-watch
+docker run --rm -p 8000:8000 --env-file .env night-watch
 ```
